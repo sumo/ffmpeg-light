@@ -97,11 +97,11 @@ foreign import ccall "avcodec_receive_frame"
 foreign import ccall "avcodec_receive_packet"
   avcodec_receive_packet :: AVCodecContext -> AVPacket -> IO CInt
 
-foreign import ccall "av_get_channel_name"
-  av_get_channel_name :: CULong -> IO CString
+foreign import ccall "av_channel_name"
+  av_get_channel_name :: Ptr () -> CSize -> AVChannel -> IO CInt
 
-foreign import ccall "av_get_channel_description"
-  av_get_channel_description :: CULong -> IO CString
+foreign import ccall "av_channel_description"
+  av_get_channel_description :: Ptr () -> CSize -> AVChannel -> IO CInt
 
 -- Return size of buffer for image.
 foreign import ccall "av_image_get_buffer_size"
