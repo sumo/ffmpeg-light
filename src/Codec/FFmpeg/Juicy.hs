@@ -25,6 +25,7 @@ import Codec.Picture.Extra (rotate180, rotateRight90, rotateLeft90)
 import Control.Monad.IO.Class (MonadIO)
 import Control.Monad.Trans.Class (lift)
 import Control.Monad (guard, (>=>), (<=<))
+import Data.Functor ((<&>))
 
 -- | Convert 'AVFrame' to a 'Vector'.
 frameToVector :: AVFrame -> IO (Maybe (V.Vector CUChar))
@@ -38,8 +39,7 @@ frameToVectorT frame = do
   v <- MaybeT $ do
     v <- VM.new bufSize
 
-    VM.unsafeWith v (frameCopyToBuffer frame)
-      >>= return . maybe Nothing (const (Just v))
+    VM.unsafeWith v (frameCopyToBuffer frame) <&> maybe Nothing (const (Just v))
 
   lift $ V.unsafeFreeze v
 
@@ -87,12 +87,12 @@ toJuicyImage mdisp frame = runMaybeT $ do
   maybe (pure img) (pure . rotate img) mdisp
 
 rotate :: forall p. (JuicyPixelFormat p) =>  Image p  -> DisplayRotationDegrees -> Image p
-rotate img rotation
-  | abs rotation >= 180 = rotate180 img
-  | rotation == (-90) = rotateRight90 img
-  | rotation == 90 = rotateLeft90 img
+rotate img rot
+  | abs rot >= 180 = rotate180 img
+  | rot == (-90) = rotateRight90 img
+  | rot == 90 = rotateLeft90 img
   -- TODO handle this exception case
-  | otherwise = img 
+  | otherwise = img
 
 
 -- | Save an 'AVFrame' to a PNG file on disk assuming the frame could
@@ -120,8 +120,8 @@ juicyPixelStride _ =
 
 type Metadata = NonEmpty (String, String)
 
-rotateImage :: JuicyPixelFormat p => Bool -> VideoStreamMetadata -> AVFrame -> MaybeT IO (Image p)
-rotateImage rotateIfPresent md = MaybeT . toJuicyImage (if rotateIfPresent then displayRotation md else Nothing)
+rotateImage :: JuicyPixelFormat p => Bool -> VideoFrame -> MaybeT IO (Image p)
+rotateImage rotateIfPresent md = MaybeT $ toJuicyImage (if rotateIfPresent then rotation md else Nothing) (vFrame md)
 
 -- | Read frames from a video stream. Optionally rotate the image
 -- if display rotation metadata is present
@@ -132,14 +132,14 @@ imageReaderT ::
     MonadError String m,
     JuicyPixelFormat p
   ) =>
-  Bool -> 
+  Bool ->
   InputSource ->
-  m (IO (Maybe (Image p)), IO (), VideoStreamMetadata)
+  m (IO (Maybe (Image p)), IO ())
 imageReaderT rotateIfPresent is = do
-  (r, c, md) <- frameReader (juicyPixelFormat ([] :: [p])) is
-  pure (aux md r, c, md)
+  (r, c) <- frameReader (juicyPixelFormat ([] :: [p])) is
+  pure (aux r, c)
   where
-    aux md r = runMaybeT $ MaybeT r >>= rotateImage rotateIfPresent md
+    aux r = runMaybeT $ MaybeT r >>= rotateImage rotateIfPresent
 
 -- | Read frames from a video stream. Errors are thrown as
 -- 'IOException's.
@@ -147,7 +147,7 @@ imageReader ::
   (JuicyPixelFormat p) =>
   Bool ->
   InputSource ->
-  IO (IO (Maybe (Image p)), IO (), VideoStreamMetadata)
+  IO (IO (Maybe (Image p)), IO ())
 imageReader mdisp = either error return <=< (runExceptT . imageReaderT mdisp)
 
 -- | Read time stamped frames from a video stream. Time is given in
@@ -162,14 +162,14 @@ imageReaderTimeT ::
   ) =>
   Bool ->
   InputSource ->
-  m (IO (Maybe (Image p, Double)), IO (), VideoStreamMetadata)
+  m (IO (Maybe (Image p, Double)), IO ())
 imageReaderTimeT rotateIfPresent is = do
-  (r, c, md) <- frameReaderTime (juicyPixelFormat ([] :: [p])) is
-  pure (aux md r, c, md)
+  (r, c) <- frameReaderTime (juicyPixelFormat ([] :: [p])) is
+  pure (aux r, c)
   where
-    aux md r = runMaybeT $ do
+    aux r = runMaybeT $ do
       (frame, ts) <- MaybeT r
-      frame' <- rotateImage rotateIfPresent md frame
+      frame' <- rotateImage rotateIfPresent frame
       return (frame', ts)
 
 -- | Read time stamped frames from a video stream. Time is given in
@@ -179,7 +179,7 @@ imageReaderTime ::
   (JuicyPixelFormat p) =>
   Bool ->
   InputSource ->
-  IO (IO (Maybe (Image p, Double)), IO (), VideoStreamMetadata)
+  IO (IO (Maybe (Image p, Double)), IO ())
 imageReaderTime mdisp = either error return <=< runExceptT . imageReaderTimeT mdisp
 
 -- | Open a target file for writing a video stream. When the returned

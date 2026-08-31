@@ -31,8 +31,13 @@ foreign import ccall "av_frame_get_buffer"
 foreign import ccall "av_frame_free"
   av_frame_free :: Ptr AVFrame -> IO ()
 
-foreign import ccall "avcodec_close"
-  codec_close :: AVCodecContext -> IO CInt
+foreign import ccall "avcodec_free_context"
+  avcodec_free_context :: Ptr AVCodecContext -> IO ()
+
+freeCodecContext :: AVCodecContext -> IO ()
+freeCodecContext ctx = alloca $ \ptr -> do 
+  poke ptr ctx
+  avcodec_free_context ptr
 
 foreign import ccall "av_init_packet"
   init_packet :: AVPacket -> IO ()
@@ -351,9 +356,6 @@ listSupportedSampleRates codec = do
                         v <- peek ptr
                         return $ v == 0
                  )
-
-first3 :: (t -> a) -> (t, b, c) -> (a, b, c)
-first3 f (a,b,c) = (f a,b,c)
 
 set_channel_layout :: HasPtr a => a -> String -> AVChannelLayout -> IO CInt
 set_channel_layout target str avchl = 

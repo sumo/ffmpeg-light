@@ -307,7 +307,7 @@ initVideoStream vp oc = do
                            | codec == avCodecIdRawvideo -> avPixFmtRgb24
                            | codec == avCodecIdGif -> avPixFmtPal8
                            | otherwise -> avPixFmtYuv420p
-  forM_ (vpDisplayRotation vp) $ \dispRot -> addAsSideData st dispRot
+  forM_ (vpDisplayRotation vp) $ \dispRot -> addCodecContextSideData ctx dispRot
   -- Some formats want stream headers to be separate
   needsHeader <- checkFlag avfmtGlobalheader <$>
                  (getOutputFormat oc >>= getFormatFlags)
@@ -708,7 +708,7 @@ avWriter outputFormat sp fname = do
 #endif
             go Nothing = do addFrame Nothing
                             writeClose
-                            _ <- codec_close ctx
+                            _ <- freeCodecContext ctx
                             with dstFrame av_frame_free
                             av_free (getPtr pkt)
                             avio_close_check oc
@@ -749,7 +749,7 @@ avWriter outputFormat sp fname = do
                 writeAudioFrame Nothing = do
                   read_pkts
                   writeClose
-                  _ <- codec_close ctx
+                  _ <- freeCodecContext ctx
                   return ()
                 writeAudioFrame (Just frame) = writeAudioFrame' frame
 

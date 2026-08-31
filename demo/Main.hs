@@ -1,17 +1,31 @@
 module Main where
 import Codec.FFmpeg
+    ( InputSource(Camera, File),
+      imageReader,
+      imageReaderTime,
+      imageWriter,
+      CameraConfig(CameraConfig),
+      initFFmpeg,
+      setLogLevel,
+      defaultParams,
+      avLogTrace,
+      defaultCameraConfig )
 import Codec.Picture
-import Control.Monad (replicateM_)
+    ( DynamicImage(ImageRGB8),
+      PixelRGB8,
+      Pixel8,
+      Image(Image),
+      savePngImage )
+import Control.Monad ( replicateM_, unless )
 import qualified Data.Time.Clock as C
 import qualified Data.Vector.Storable as V
 import System.Environment
 import qualified System.Info as Info
-import Control.Monad (unless)
 
 -- The example used in the README
 firstFrame :: IO (Maybe DynamicImage)
 firstFrame = do initFFmpeg
-                (getFrame, cleanup, _) <- imageReader False (File "myVideo.mov")
+                (getFrame, cleanup) <- imageReader False (File "myVideo.mov")
                 (fmap ImageRGB8 <$> getFrame) <* cleanup
 
 -- | Generate a video that pulses from light to dark.
@@ -40,10 +54,10 @@ testEncode = initFFmpeg >> setLogLevel avLogTrace >> pulseVid >> putStrLn "All d
 -- 'savePngImage' lines to automatically decode to grayscale images!
 testDecode :: FilePath -> IO ()
 testDecode vidFile =
-  do 
-    initFFmpeg 
+  do
+    initFFmpeg
     -- setLogLevel avLogTrace
-    (getFrame, cleanup, maybeMetadata) <- imageReaderTime True (File vidFile)
+    (getFrame, cleanup) <- imageReaderTime True (File vidFile)
     frame1 <- getFrame
     case frame1 of
       Just (avf,ts) -> do putStrLn $ "Frame at "++show ts
@@ -73,7 +87,7 @@ testCamera =
   do initFFmpeg -- Defaults to quiet (minimal) logging
      -- setLogLevel avLogInfo -- Restore standard ffmpeg logging
 
-     (getFrame, cleanup, maybeMetadata) <- imageReader False $
+     (getFrame, cleanup) <- imageReader False $
        case Info.os of
          "linux" ->
            let cfg = CameraConfig (Just 30) Nothing (Just "mjpeg")
@@ -85,8 +99,7 @@ testCamera =
      frame1 <- getFrame
      case frame1 of
        img@(Just (Image w h _)) ->
-         do let [w',h'] = map fromIntegral [w,h]
-            writeFrame <- imageWriter (defaultParams w' h') "camera.mov"
+         do writeFrame <- imageWriter (defaultParams (fromIntegral w) (fromIntegral h)) "camera.mov"
             writeFrame (img :: Maybe (Image PixelRGB8))
             let go = getFrame >>= writeFrame
             loopFor 10 go

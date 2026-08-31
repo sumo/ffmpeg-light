@@ -20,10 +20,11 @@ import           Control.Monad.Trans.Maybe
 import           Foreign.C.String
 import           Foreign.C.Types
 import           Foreign.Marshal.Alloc     (alloca, free, mallocBytes)
-import           Foreign.Marshal.Array     (advancePtr, peekArray)
+import           Foreign.Marshal.Array     (advancePtr)
 import           Foreign.Marshal.Utils     (with)
 import           Foreign.Ptr
 import           Foreign.Storable
+import           Data.Bifunctor (first)
 
 -- * FFI Declarations
 
@@ -183,7 +184,7 @@ createCodecContext cod stream = do
   res <- avcodec_parameters_to_context pCodecCtx codecPar
   when (res < 0) (fail "Couldn't get codec parameters for video stream")
   pure pCodecCtx
-      
+
 -- | Find a registered decoder with a codec ID matching that found in
 -- the given 'AVCodecContext'.
 getDecoder :: (MonadIO m, MonadError String m)
@@ -209,47 +210,36 @@ readFrameCheck ctx pkt = do
   r <- av_read_frame ctx pkt
   when (r < 0) (fail "Frame read failed")
 
-data VideoStreamMetadata = VideoStreamMetadata
-  { metadata :: Maybe AVDictionary
-  , displayRotation :: Maybe DisplayRotationDegrees
-  }
-
-extractVideoStreamMetadata :: MonadIO m => AVStream -> m VideoStreamMetadata
-extractVideoStreamMetadata vidStream = do
-  sd <- getStreamSideData vidStream
-  VideoStreamMetadata <$> structMetadata vidStream <*> extractDisplayRotation sd
 
 -- | Read frames of the given 'AVPixelFormat' from a video stream.
 -- | Also read side data or metadata of stream and return this if present
 frameReader :: (MonadIO m, MonadError String m)
-            => AVPixelFormat -> InputSource -> m (IO (Maybe AVFrame), IO (), VideoStreamMetadata )
+            => AVPixelFormat -> InputSource -> m (IO (Maybe VideoFrame), IO () )
 frameReader dstFmt ipt = do 
   inputContext <- openInput ipt
   checkStreams inputContext
-  (vidStreamIndex, ctx, cod, vidStream) <- findVideoStream inputContext
+  (vidStreamIndex, ctx, cod, _) <- findVideoStream inputContext
   _ <- openCodec ctx cod
-  metaAndSide <- extractVideoStreamMetadata vidStream
   (reader, cleanup) <- prepareReader inputContext vidStreamIndex dstFmt ctx
-  pure (reader, cleanup, metaAndSide)
+  pure (reader, cleanup)
 
 -- | Read RGB frames with the result in the 'MaybeT' transformer.
 --
 -- > frameReaderT = fmap (first MaybeT) . frameReader
 frameReaderT :: (Functor m, MonadIO m, MonadError String m)
-             => InputSource -> m (MaybeT IO AVFrame, IO (), VideoStreamMetadata)
-frameReaderT = fmap (first3 MaybeT) . frameReader avPixFmtRgb24
+             => InputSource -> m (MaybeT IO VideoFrame, IO ())
+frameReaderT = fmap (first MaybeT) . frameReader avPixFmtRgb24
   
 -- | Read time stamped frames of the given 'AVPixelFormat' from a
 -- video stream. Time is given in seconds from the start of the
 -- stream.
 frameReaderTime :: (MonadIO m, MonadError String m)
                 => AVPixelFormat -> InputSource
-                -> m (IO (Maybe (AVFrame, Double)), IO (), VideoStreamMetadata)
+                -> m (IO (Maybe (VideoFrame, Double)), IO ())
 frameReaderTime dstFmt src =
   do inputContext <- openInput src
      checkStreams inputContext
      (vidStreamIndex, ctx, cod, vidStream) <- findVideoStream inputContext
-     metaAndSide <- extractVideoStreamMetadata vidStream
      _ <- openCodec ctx cod
      (reader, cleanup) <- prepareReader inputContext vidStreamIndex dstFmt ctx
      AVRational num den <- liftIO $ getTimeBase vidStream
@@ -262,7 +252,7 @@ frameReaderTime dstFmt src =
                        Nothing -> return Nothing
                        Just f -> do t <- frameTime' f
                                     return $ Just (f, t)
-     return (readTS, cleanup, metaAndSide)
+     return (readTS, cleanup)
 
 frameAudioReader :: (MonadIO m, MonadError String m)
                  => InputSource -> m (AudioStream, IO (Maybe AVFrame), IO (), Maybe AVDictionary)
@@ -295,8 +285,8 @@ frameAudioReader fileName = do
 --
 -- > frameReaderT = fmap (first MaybeT) . frameReader
 frameReaderTimeT :: (Functor m, MonadIO m, MonadError String m)
-                 => InputSource -> m (MaybeT IO (AVFrame, Double), IO (), VideoStreamMetadata)
-frameReaderTimeT = fmap (first3 MaybeT) . frameReaderTime avPixFmtRgb24
+                 => InputSource -> m (MaybeT IO (VideoFrame, Double), IO ())
+frameReaderTimeT = fmap (first MaybeT) . frameReaderTime avPixFmtRgb24
 
 prepareAudioReader :: (MonadIO m, MonadError String m)
                    => AVFormatContext -> CInt -> AVCodecContext
@@ -306,7 +296,7 @@ prepareAudioReader fmtCtx audStream codCtx =
     frame <- frame_alloc_check
     pkt <- av_packet_alloc
     let cleanup = do with frame av_frame_free
-                     _ <- codec_close codCtx
+                     _ <- freeCodecContext codCtx
                      with fmtCtx close_input
                      free (getPtr pkt)
         getFrame = do
@@ -320,17 +310,27 @@ prepareAudioReader fmtCtx audStream codCtx =
                   whichStream <- getStreamIndex pkt
                   if whichStream == audStream
                     then do
-                      runWithError "Error sending packet" (avcodec_send_packet codCtx pkt)
+                      void $ runWithError "Error sending packet" (avcodec_send_packet codCtx pkt)
                       getFrame
                     else free_packet pkt >> getFrame
             else return $ Just frame
     return (getFrame `catchError` const (return Nothing), cleanup)
 
+data VideoFrame = VideoFrame
+  { vFrame :: AVFrame
+  , rotation :: Maybe DisplayRotationDegrees
+  }
+
+instance HasPts VideoFrame where
+  getPts = getPts . vFrame
+  setPts f v = setPts (vFrame f) v
+  hasPts = hasPts . vFrame
+
 -- | Construct an action that gets the next available frame, and an
 -- action to release all resources associated with this video stream.
 prepareReader :: (MonadIO m, MonadError String m)
               => AVFormatContext -> CInt -> AVPixelFormat -> AVCodecContext
-              -> m (IO (Maybe AVFrame), IO ())
+              -> m (IO (Maybe VideoFrame), IO ())
 prepareReader fmtCtx vidStream dstFmt codCtx =
   wrapIOError $
   do fRaw <- frame_alloc_check
@@ -351,7 +351,7 @@ prepareReader fmtCtx vidStream dstFmt codCtx =
      pkt <- AVPacket <$> mallocBytes packetSize
      let cleanup = do with fRgb av_frame_free
                       with fRaw av_frame_free
-                      _ <- codec_close codCtx
+                      _ <- freeCodecContext codCtx
                       with fmtCtx close_input
                       free (getPtr pkt)
          -- This function follows the steps from https://ffmpeg.org/doxygen/trunk/group__lavc__encdec.html
@@ -361,7 +361,7 @@ prepareReader fmtCtx vidStream dstFmt codCtx =
               readFrameCheck fmtCtx pkt
               whichStream <- getStreamIndex pkt
               if whichStream == vidStream then do
-                avcodec_send_packet codCtx pkt -- TODO: non zero is an error here
+                void $ runWithError "Decoding after AV_ERROR_EAGAIN" (avcodec_send_packet codCtx pkt) -- TODO: non zero is an error here
                 free_packet pkt
                 getFrame
              
@@ -379,30 +379,11 @@ prepareReader fmtCtx vidStream dstFmt codCtx =
 
               -- Copy the raw frame's timestamp to the RGB frame
               getPktDts fRaw >>= setPts fRgb
-
+              mdr <- extractDisplayRotation codCtx pkt fRaw
               free_packet pkt
-              return $ Just fRgb
+              return $ Just (VideoFrame fRgb mdr)
            
      return (getFrame `catchError` const (return Nothing), cleanup)
 
-getStreamSideData :: MonadIO m => AVStream -> m [AVPacketSideData]
-getStreamSideData avstream = liftIO $ do
-  nbs <- fromIntegral <$> getNbSideData avstream
-  if nbs > 0 then do
-    sdArray <- getSideData avstream
-    peekArray nbs sdArray
-  else  pure []
-
-extractDisplayRotation :: MonadIO m => [AVPacketSideData] -> m (Maybe DisplayRotationDegrees)
-extractDisplayRotation = go Nothing
-  where 
-    go dsp@(Just _) _ = pure dsp
-    go Nothing (nextElem:xs) = do 
-      disprm <- liftIO (getDisplayRotation nextElem)
-      case disprm of 
-        Nothing -> go Nothing xs
-        Just dispr -> pure (Just dispr)
-    go anything [] = pure anything
-    
 
 

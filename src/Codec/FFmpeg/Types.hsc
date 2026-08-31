@@ -1,5 +1,5 @@
 {-# LANGUAGE ForeignFunctionInterface, FlexibleInstances,
-             GeneralizedNewtypeDeriving #-}
+             GeneralizedNewtypeDeriving, CApiFFI, DuplicateRecordFields #-}
 module Codec.FFmpeg.Types where
 import Codec.FFmpeg.Enums
 import Control.Monad (zipWithM_,when)
@@ -8,7 +8,7 @@ import Foreign.C.String (CString)
 import Foreign.C.Types
 import Foreign.Ptr
 import Foreign.Storable
-import Foreign.Marshal.Alloc (malloc)
+import Foreign.Marshal.Alloc (malloc, alloca)
 import Control.Monad.IO.Class (liftIO, MonadIO)
 
 #include <libavcodec/avcodec.h>
@@ -90,18 +90,20 @@ foreign import ccall "avcodec_alloc_context3"
 #mkField Width, CInt
 #mkField Height, CInt
 #mkField TimeBase, AVRational
+#mkField PkTimeBase, AVRational
 #mkField GopSize, CInt
 #mkField PixelFormat, AVPixelFormat
 #mkField CodecFlags, CodecFlag
 #mkField CodecID, AVCodecID
 #mkField PrivData, (Ptr ())
-#mkField TicksPerFrame, CInt
 #mkField RawAspectRatio, AVRational
 #mkField SampleRate, CInt
 #mkField ChannelLayout, AVChannelLayout
 #mkField FrameSize, CInt
 #mkField FrameRate, AVRational
 #mkField Codec, AVCodec
+#mkField ContextSideData, (Ptr AVPacketSideData)
+#mkField NbSideData, CInt
 
 #hasField AVCodecContext, BitRate, bit_rate
 #hasField AVCodecContext, Codec, codec
@@ -113,20 +115,34 @@ foreign import ccall "avcodec_alloc_context3"
 #hasField AVCodecContext, CodecFlags, flags
 #hasField AVCodecContext, CodecID, codec_id
 #hasField AVCodecContext, PrivData, priv_data
-#hasField AVCodecContext, TicksPerFrame, ticks_per_frame
 #hasField AVCodecContext, RawAspectRatio, sample_aspect_ratio
 #hasField AVCodecContext, SampleRate, sample_rate
 #hasField AVCodecContext, ChannelLayout, ch_layout
 #hasField AVCodecContext, SampleFormat, sample_fmt
 #hasField AVCodecContext, FrameSize, frame_size
 #hasField AVCodecContext, FrameRate, framerate
+#hasField AVCodecContext, PkTimeBase, pkt_timebase
+#hasField AVCodecContext, ContextSideData, coded_side_data
+#hasField AVCodecContext, NbSideData, nb_coded_side_data
 
-getFps :: (HasTimeBase a, HasTicksPerFrame a) => a -> IO CDouble
-getFps x = do
-  timeBase <- getTimeBase x
-  ticksPerFrame <- getTicksPerFrame x
-  pure (1.0 / av_q2d timeBase / fromIntegral ticksPerFrame)
+getAVCodecContextSideData avc = (#{ptr AVCodecContext, coded_side_data} avc, #{ptr AVCodecContext, nb_coded_side_data} avc) 
 
+foreign import capi "Codec/FFmpeg/Types_hsc.h wrap_av_guess_frame_rate"
+  wrap_av_guess_frame_rate :: AVFormatContext -> AVStream -> Ptr () -> Ptr AVRational -> IO ()
+
+#{def
+  void wrap_av_guess_frame_rate(AVFormatContext *ctx, AVStream *st, AVFrame *frame, AVRational *out_fps) {
+    *out_fps = av_guess_frame_rate(ctx, st, frame);
+  }
+}
+
+guessFrameRate :: AVFormatContext -> AVStream -> Ptr () -> IO (Maybe AVRational)
+guessFrameRate ctx stream framePtr = 
+    alloca $ \ratioPtr -> do
+        wrap_av_guess_frame_rate ctx stream framePtr ratioPtr
+        ratio <- peek ratioPtr
+        return (nonZeroAVRational ratio)
+  
 getAspectRatio :: HasRawAspectRatio a => a -> IO (Maybe AVRational)
 getAspectRatio = fmap nonZeroAVRational . getRawAspectRatio
 
@@ -150,6 +166,25 @@ foreign import ccall "avcodec_parameters_to_context"
                                   -> AVCodecParameters
                                   -> IO CInt
 
+data AVFrameSideData = AVFrameSideData {
+  data_ :: Ptr (),
+  size :: CSize,
+  metadata :: Ptr AVDictionary
+}
+
+instance Storable AVFrameSideData where
+  sizeOf _ = #size AVFrameSideData
+  alignment _ = #alignment AVFrameSideData
+  peek ptr = AVFrameSideData 
+    <$> (#peek AVFrameSideData, data) ptr
+    <*> (#peek AVFrameSideData, size) ptr
+    <*> (#peek AVFrameSideData, metadata) ptr
+ 
+  poke ptr (AVFrameSideData dta sz t) = do 
+    (#poke AVFrameSideData, data) ptr dta
+    (#poke AVFrameSideData, size) ptr sz
+    (#poke AVFrameSideData, metadata) ptr t
+
 data AVPacketSideData = AVPacketSideData {
   data_ :: Ptr (),
   size :: CSize,
@@ -158,7 +193,7 @@ data AVPacketSideData = AVPacketSideData {
 
 instance Storable AVPacketSideData where
   sizeOf _ = #size AVPacketSideData
-  alignment _ = #size AVPacketSideData
+  alignment _ = #alignment AVPacketSideData
   peek ptr = AVPacketSideData 
     <$> (#peek AVPacketSideData, data) ptr
     <*> (#peek AVPacketSideData, size) ptr
@@ -175,18 +210,12 @@ newtype AVStream = AVStream (Ptr ()) deriving (Storable, HasPtr)
 #mkField StreamIndex, CInt
 #mkField CodecParams, AVCodecParameters
 #mkField Dictionary, AVDictionary
-#mkField SideData, (Ptr AVPacketSideData)
-#mkField NbSideData, CInt
-
--- Update this to include side data & metadata in the structure
 
 #hasField AVStream, Id, id
 #hasField AVStream, TimeBase, time_base
 #hasField AVStream, StreamIndex, index
 #hasField AVStream, CodecParams, codecpar
 #hasField AVStream, Dictionary, metadata
-#hasField AVStream, SideData, side_data
-#hasField AVStream, NbSideData, nb_side_data
 
 newtype AVCodec = AVCodec (Ptr ()) deriving (Storable, HasPtr)
 #mkField LongName, CString
@@ -225,6 +254,8 @@ newtype AVFrame = AVFrame (Ptr ()) deriving (Storable, HasPtr)
 #mkField ExtendedData, (Ptr (Ptr ()))
 #mkField NumSamples, CInt
 #mkField Format, CInt
+#mkField FrameSideData, (Ptr (Ptr AVFrameSideData))
+#mkField FrameNbSideData, CInt
 
 #hasField AVFrame, PixelFormat, format
 #hasField AVFrame, SampleFormat, format
@@ -239,6 +270,8 @@ newtype AVFrame = AVFrame (Ptr ()) deriving (Storable, HasPtr)
 #hasField AVFrame, Format, format
 #hasField AVFrame, ChannelLayout, ch_layout
 #hasField AVFrame, SampleRate, sample_rate
+#hasField AVFrame, FrameSideData, side_data
+#hasField AVFrame, FrameNbSideData, nb_side_data
 
 newtype SwsContext = SwsContext (Ptr ()) deriving (Storable, HasPtr)
 newtype AVOutputFormat = AVOutputFormat (Ptr ()) deriving (Storable, HasPtr)
@@ -280,6 +313,8 @@ newtype AVPacket = AVPacket (Ptr ()) deriving (Storable, HasPtr)
 #mkField PacketFlags, PacketFlag
 #mkField Dts, CLong
 #mkField Duration, CULong
+#mkField PacketSideData, (Ptr AVPacketSideData)
+#mkField SideDataElements, CInt
 
 #hasField AVPacket, PktData, data
 #hasField AVPacket, Size, size
@@ -288,6 +323,8 @@ newtype AVPacket = AVPacket (Ptr ()) deriving (Storable, HasPtr)
 #hasField AVPacket, Pts, pts
 #hasField AVPacket, Dts, dts
 #hasField AVPacket, Duration, duration
+#hasField AVPacket, PacketSideData, side_data
+#hasField AVPacket, SideDataElements, side_data_elems
 
 -- | @sizeof@ the 'AVPacket' structure in bytes.
 packetSize :: Int
@@ -363,6 +400,12 @@ foreign import ccall "av_rescale_rnd"
 -- | Convert an 'AVRational' to a 'Double'
 av_q2d :: AVRational -> CDouble
 av_q2d r = fromIntegral (numerator r) / fromIntegral (denomenator r)
+
+safeQ2D :: AVRational -> Maybe CDouble
+safeQ2D rat
+    | denomenator rat == 0 = Nothing  -- Prevents divide by zero (catches 0/0)
+    | numerator rat <= 0 = Nothing  -- Negative or zero numerator is an invalid frame rate
+    | otherwise    = Just (av_q2d rat)
 
 -- | Rescale an integer from one time base to another.
 av_rescale_q :: CLong -> AVRational -> AVRational -> CLong
